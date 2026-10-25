@@ -2,6 +2,8 @@
 
 Desktop diff reviewer (Tauri 2 + React). Open a git repository, step through every change, comment on any code, and send the whole review to Claude Code to fix.
 
+![AI Auditor: diff with inline review comments on the left, full file scrolled to the current change on the right](docs/screenshot.png)
+
 ## Features
 
 - **Step through changes** — every hunk (and binary/rename-only file) is one stop. Diff on the left; the full file on the right scrolls to and highlights the current change.
