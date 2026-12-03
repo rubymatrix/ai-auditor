@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Open AI Auditor on a git worktree, optionally with pull request context.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ai-auditor [path] [options]
+
+Opens AI Auditor on the git worktree at path (default: the current folder).
+If the app is already open, it switches to this worktree.
+
+Options:
+  --pr[=BASE]          Review as a pull request into BASE (e.g. origin/main)
+  --stack[=TRUNK]      Review as a PR stack on top of TRUNK
+  --title TEXT         PR title for the current branch
+  --body TEXT          PR description (Markdown)
+  --body-file FILE     Read the PR description from FILE ("-" reads stdin)
+  --note TEXT          Add a general review note (repeat the flag for more)
+  --panel pr|review    Side panel to open
+  -h, --help           Show this help
+
+Environment:
+  AI_AUDITOR_APP       App name or path for `open -a` on macOS (default: "AI Auditor")
+  AI_AUDITOR_BIN       Run this app binary instead (needed on Linux)
+EOF
+}
+
+path=""
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --title | --body | --note | --panel)
+      [ $# -ge 2 ] || { echo "ai-auditor: $1 needs a value" >&2; exit 2; }
+      args+=("$1=$2"); shift 2 ;;
+    --body-file | --body-file=*)
+      if [ "$1" = "--body-file" ]; then
+        [ $# -ge 2 ] || { echo "ai-auditor: --body-file needs a value" >&2; exit 2; }
+        file=$2; shift 2
+      else
+        file=${1#--body-file=}; shift
+      fi
+      if [ "$file" = "-" ]; then
+        # The app may start after this script exits, so the text has to live in a file.
+        file=$(mktemp "${TMPDIR:-/tmp}/ai-auditor-body.XXXXXX")
+        cat >"$file"
+      fi
+      [ -f "$file" ] || { echo "ai-auditor: no such file: $file" >&2; exit 2; }
+      args+=("--body-file=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")") ;;
+    -*) args+=("$1"); shift ;;
+    *) path=$1; shift ;;
+  esac
+done
+
+root=$(git -C "${path:-.}" rev-parse --show-toplevel 2>/dev/null) || {
+  echo "ai-auditor: ${path:-.} is not inside a git repository" >&2
+  exit 1
+}
+
+if [ -n "${AI_AUDITOR_BIN:-}" ]; then
+  nohup "$AI_AUDITOR_BIN" ${args[@]+"${args[@]}"} "$root" >/dev/null 2>&1 &
+elif [ "$(uname)" = "Darwin" ]; then
+  # -n starts a fresh copy; if the app is already open, that copy hands over and quits.
+  open -n -a "${AI_AUDITOR_APP:-AI Auditor}" --args ${args[@]+"${args[@]}"} "$root"
+else
+  echo "ai-auditor: set AI_AUDITOR_BIN to the AI Auditor app binary" >&2
+  exit 1
+fi
+echo "Opened AI Auditor on $root"

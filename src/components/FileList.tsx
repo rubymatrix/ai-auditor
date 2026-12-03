@@ -1,4 +1,5 @@
-import type { Change, FileDiff, ReviewComment } from "../types";
+import { useState } from "react";
+import type { AuditFlag, Change, CommitInfo, FileDiff, ReviewComment } from "../types";
 import { filePath } from "../types";
 
 interface Props {
@@ -8,6 +9,10 @@ interface Props {
   viewed: Set<string>;
   comments: ReviewComment[];
   onSelectFile: (fileIndex: number) => void;
+  /** Commits in the pull request, newest first (PR mode only). */
+  prCommits?: CommitInfo[];
+  onOpenCommit?: (sha: string) => void;
+  flags: AuditFlag[];
 }
 
 const STATUS_LETTER: Record<FileDiff["status"], string> = {
@@ -18,9 +23,34 @@ const STATUS_LETTER: Record<FileDiff["status"], string> = {
   renamed: "R",
 };
 
-export function FileList({ files, changes, currentFile, viewed, comments, onSelectFile }: Props) {
+export function FileList({ files, changes, currentFile, viewed, comments, onSelectFile, prCommits, onOpenCommit, flags }: Props) {
+  const [showCommits, setShowCommits] = useState(true);
   return (
     <div className="file-list">
+      {prCommits && (
+        <div className={`pr-commits ${showCommits ? "open" : ""}`}>
+          <div className="pane-title clickable" onClick={() => setShowCommits((v) => !v)}>
+            <span>{showCommits ? "▾" : "▸"} Commits</span>
+            <span className="muted small">{prCommits.length}</span>
+          </div>
+          {showCommits && (
+            <div className="pane-scroll">
+              {prCommits.length === 0 && <div className="pane-note small">No commits ahead of the base.</div>}
+              {prCommits.map((c) => (
+                <div
+                  key={c.sha}
+                  className="commit-item"
+                  onClick={() => onOpenCommit?.(c.sha)}
+                  title={`${c.subject}\n${c.author} · ${c.when}\nClick to review just this commit`}
+                >
+                  <span className="sha">{c.short}</span>
+                  <span className="subject">{c.subject}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="pane-title">
         <span>Files</span>
         <span className="muted small">{files.length}</span>
@@ -31,6 +61,7 @@ export function FileList({ files, changes, currentFile, viewed, comments, onSele
           const fc = changes.filter((c) => c.fileIndex === i);
           const done = fc.filter((c) => viewed.has(c.id)).length;
           const nComments = comments.filter((c) => c.file === path && c.status !== "resolved").length;
+          const nFlags = flags.filter((x) => x.file === path).length;
           const slash = path.lastIndexOf("/");
           return (
             <div
@@ -45,6 +76,7 @@ export function FileList({ files, changes, currentFile, viewed, comments, onSele
                 {slash > 0 && <span className="dir">{path.slice(0, slash)}</span>}
               </span>
               {nComments > 0 && <span className="pill">💬{nComments}</span>}
+              {nFlags > 0 && <span className="pill flag" title="Comment-audit flags">⚑{nFlags}</span>}
               <span className="count">
                 {done}/{fc.length}
               </span>

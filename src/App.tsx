@@ -1,24 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import "highlight.js/styles/github-dark.css";
 import "./App.css";
 
-import { api, specLabel } from "./api";
+import { api, specHasWorktree, specLabel } from "./api";
 import { highlightLines } from "./highlight";
 import { buildPrompt } from "./prompt";
+import { auditDiff, RULE_LABEL } from "./audit";
 import type {
+  AuditFlag,
   Change,
   CommentAnchor,
+  LaunchRequest,
   CommitInfo,
   DiffSpec,
   FileContent,
   FileDiff,
   RepoInfo,
   ReviewComment,
+  PrContext,
+  PrDraft,
+  PrInfo,
+  PrResult,
+  PrSummary,
+  PrTarget,
+  StackBranch,
   ReviewState,
   Side,
+  Worktree,
 } from "./types";
 import { filePath } from "./types";
 import { DiffPane, buildDiffRows } from "./components/DiffPane";
@@ -30,8 +41,11 @@ import { SendDialog, type SendMode } from "./components/SendDialog";
 import { ClaudeConsole, parseStreamLine, type ConsoleEntry } from "./components/ClaudeConsole";
 import { SpecPicker } from "./components/SpecPicker";
 import type { CommentActions } from "./components/InlineComments";
+import { PrPanel, emptyDraft } from "./components/PrPanel";
 
 const RECENT_KEY = "ai-auditor.recentRepos";
+const UNTRACKED_KEY = "ai-auditor.showUntracked";
+const prBaseKey = (root: string) => `ai-auditor.prBase:${root}`;
 const CONTEXT_LINES = 3;
 const MAX_HUNK_LINES = 150;
 
@@ -92,7 +106,7 @@ export default function App() {
   const [review, setReview] = useState<ReviewState>(emptyReview);
   const [chip, setChip] = useState<Chip | null>(null);
   const [composer, setComposer] = useState<ComposerState | null>(null);
-  const [showReview, setShowReview] = useState(false);
+  const [side, setSide] = useState<"review" | "pr" | null>(null);
   const [sendPrompt, setSendPrompt] = useState<{ prompt: string; ids: string[] } | null>(null);
   const [claudePath, setClaudePath] = useState<string | null>(null);
   const [consoleState, setConsoleState] = useState<{ open: boolean; running: boolean; code?: number | null; entries: ConsoleEntry[] }>({
@@ -103,10 +117,26 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>(loadRecent);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [prInfo, setPrInfo] = useState<PrInfo | null>(null);
+  const [prSummary, setPrSummary] = useState<PrSummary | null>(null);
+  const [fetching, setFetching] = useState(false);
+  // The PR view to return to after drilling into one of its commits.
+  const [prReturn, setPrReturn] = useState<DiffSpec | null>(null);
+  const [prCtx, setPrCtx] = useState<PrContext | null>(null);
+  const [stack, setStack] = useState<StackBranch[]>([]);
+  const [stackLoading, setStackLoading] = useState(false);
+  const [prBusy, setPrBusy] = useState(false);
+  const [prResults, setPrResults] = useState<PrResult[] | null>(null);
+  const [worktrees, setWorktrees] = useState<Worktree[]>([]);
+  const repoRef = useRef<RepoInfo | null>(null);
+  repoRef.current = repo;
 
   const gutterAnchor = useRef<{ pane: PaneKind; row: number } | null>(null);
   const reviewLoaded = useRef(false);
   const contentCache = useRef(new Map<string, FileContent>());
+  const [showUntracked, setShowUntracked] = useState(() => localStorage.getItem(UNTRACKED_KEY) !== "false");
+  // loadDiff reads the latest value without being recreated on every toggle.
+  const untrackedRef = useRef(showUntracked);
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
@@ -132,13 +162,73 @@ export default function App() {
   const newLines = useMemo(() => splitLines(ready?.new ?? null), [ready?.new]);
   const fileComments = useMemo(() => review.comments.filter((c) => c.file === path), [review.comments, path]);
   const openComments = review.comments.filter((c) => c.status === "open");
+  const allFlags = useMemo(() => auditDiff(files), [files]);
+  const dismissed = useMemo(() => new Set(review.dismissedFlags ?? []), [review.dismissedFlags]);
+  const flags = useMemo(() => allFlags.filter((f) => !dismissed.has(f.id)), [allFlags, dismissed]);
+  const fileFlags = useMemo(() => flags.filter((f) => f.file === path), [flags, path]);
+  const sendCount = openComments.length + flags.length;
+
+  // ---------- PR staging ----------
+  const trunk =
+    spec.kind === "pr"
+      ? spec.base
+      : spec.kind === "stack"
+        ? spec.trunk
+        : (repo && localStorage.getItem(prBaseKey(repo.root))) || prInfo?.defaultBase || "";
+  const stackMode = spec.kind === "stack";
+  const target: PrTarget = useMemo(() => {
+    const saved = review.prTarget;
+    const remotes = prCtx?.remotes ?? [];
+    const trunkRemote = remotes
+      .filter((r) => trunk.startsWith(`${r.name}/`))
+      .sort((a, b) => b.name.length - a.name.length)[0];
+    const headRemote = remotes.find((r) => r.name === "origin") ?? remotes[0];
+    return {
+      targetRepo: saved?.targetRepo || trunkRemote?.slug || headRemote?.slug || "",
+      base: saved?.base || (trunkRemote ? trunk.slice(trunkRemote.name.length + 1) : trunk),
+      headRemote: saved?.headRemote || headRemote?.name || "",
+      force: saved?.force ?? false,
+    };
+  }, [review.prTarget, prCtx, trunk]);
+  const prBranches = stackMode ? stack : stack.filter((b) => b.name === prCtx?.branch);
+  const activeBranch = spec.kind === "stack" ? spec.head || null : (prCtx?.branch ?? null);
 
   // ---------- repo / diff loading ----------
   const loadDiff = useCallback(async (root: string, s: DiffSpec, keep?: { path: string; hunk: number }) => {
     setLoading(true);
     setError(null);
+    if (s.kind === "stack") {
+      localStorage.setItem(prBaseKey(root), s.trunk);
+      try {
+        const branches = await api.stackInfo(root, s.trunk, null);
+        setStack(branches);
+        const want = s.head;
+        const pick =
+          branches.find((b) => b.name === want) ?? branches.find((b) => b.current) ?? branches[branches.length - 1];
+        if (!pick) {
+          setFiles([]);
+          setError(`No stack found on top of ${s.trunk}. Check out a branch that builds on it.`);
+          setLoading(false);
+          return;
+        }
+        if (pick.name !== s.head || pick.parent !== s.parent) {
+          s = { ...s, parent: pick.parent, head: pick.name };
+          setSpec(s);
+        }
+      } catch (e) {
+        setError(String(e));
+        setLoading(false);
+        return;
+      }
+    }
+    if (s.kind === "pr") {
+      localStorage.setItem(prBaseKey(root), s.base);
+      api.prSummary(root, s.base).then(setPrSummary, () => setPrSummary(null));
+    } else {
+      setPrSummary(null);
+    }
     try {
-      const next = await api.getDiff(root, s);
+      const next = await api.getDiff(root, s, untrackedRef.current);
       contentCache.current.clear();
       setFiles(next);
       setRefreshTick((t) => t + 1);
@@ -159,28 +249,132 @@ export default function App() {
   }, []);
 
   const openRepo = useCallback(
-    async (dir: string) => {
+    /** `prBase`: open in pull request mode; "" = last used or detected default base. */
+    async (dir: string, prBase?: string | null, stackTrunk?: string | null): Promise<RepoInfo | null> => {
       try {
         const info = await api.openRepo(dir);
         reviewLoaded.current = false;
         setRepo(info);
-        setSpec({ kind: "working" });
         setChip(null);
         setComposer(null);
+        setStack([]);
+        setPrResults(null);
+        // Drop the old repo's diff so nothing loads its files against the new repo.
+        setFiles([]);
+        setContents(null);
+        setError(null);
         const r = [info.root, ...loadRecent().filter((p) => p !== info.root)].slice(0, 8);
         localStorage.setItem(RECENT_KEY, JSON.stringify(r));
         setRecent(r);
-        const [saved, cs] = await Promise.all([api.loadReview(info.root), api.listCommits(info.root)]);
+        const [saved, cs, pr] = await Promise.all([
+          api.loadReview(info.root),
+          api.listCommits(info.root),
+          api.prInfo(info.root).catch(() => null),
+        ]);
         setReview(saved?.version === 1 ? saved : emptyReview());
         reviewLoaded.current = true;
         setCommits(cs);
-        await loadDiff(info.root, { kind: "working" });
+        setPrInfo(pr);
+        const base =
+          prBase == null ? null : prBase || localStorage.getItem(prBaseKey(info.root)) || pr?.defaultBase || null;
+        const trunk =
+          stackTrunk == null ? null : stackTrunk || localStorage.getItem(prBaseKey(info.root)) || pr?.defaultBase || null;
+        const s: DiffSpec = trunk
+          ? { kind: "stack", trunk, parent: "", head: "" }
+          : base
+            ? { kind: "pr", base, worktree: false }
+            : { kind: "working" };
+        if (trunk) setSide("pr");
+        setSpec(s);
+        await loadDiff(info.root, s);
+        return info;
       } catch (e) {
         setError(String(e));
+        return null;
       }
     },
     [loadDiff],
   );
+
+  const loadPrState = useCallback(async () => {
+    if (!repo) return;
+    setStackLoading(true);
+    try {
+      const ctx = await api.prContext(repo.root);
+      setPrCtx(ctx);
+      if (trunk) setStack(await api.stackInfo(repo.root, trunk, target.targetRepo || null));
+    } catch (e) {
+      flash(String(e));
+    } finally {
+      setStackLoading(false);
+    }
+  }, [repo, trunk, target.targetRepo, flash]);
+
+  useEffect(() => {
+    if (side === "pr") loadPrState();
+    // Reload when the panel opens or the trunk changes, not on every draft edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [side, repo, trunk]);
+
+  useEffect(() => {
+    if (repo) api.prContext(repo.root).then(setPrCtx, () => setPrCtx(null));
+  }, [repo]);
+
+  const setDraft = (branch: string, d: PrDraft) =>
+    setReview((r) => ({ ...r, prDrafts: { ...r.prDrafts, [branch]: d } }));
+
+  const fillDraft = async (branch: string) => {
+    if (!repo) return;
+    const parent = stack.find((b) => b.name === branch)?.parent ?? trunk;
+    try {
+      const sum = await api.prSummary(repo.root, parent, branch);
+      const cur = review.prDrafts?.[branch] ?? emptyDraft();
+      if (cur.body.trim() && !(await ask("Replace the current title and description?", { title: "Fill from commits" }))) return;
+      const oldest = [...sum.commits].reverse();
+      const title =
+        oldest.length === 1
+          ? oldest[0].subject
+          : branch.replace(/^[^/]+\//, "").replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+      const body = ["## Summary", "", "", "## Changes", "", ...oldest.map((c) => `- ${c.subject}`)].join("\n");
+      setDraft(branch, { ...cur, title, body });
+    } catch (e) {
+      flash(String(e));
+    }
+  };
+
+  const submitPrs = async () => {
+    if (!repo || !prBranches.length) return;
+    const n = prBranches.length;
+    const lines = [
+      `Push ${n === 1 ? prBranches[0].name : `${n} branches`} to ${target.headRemote}${target.force ? " (force with lease)" : ""}`,
+      `and create or update ${n === 1 ? "a pull request" : `${n} stacked pull requests`} on ${target.targetRepo}.`,
+    ];
+    if (flags.length) lines.push("", `${flags.length} comment-audit flag${flags.length === 1 ? " is" : "s are"} still open in this diff.`);
+    if (!(await ask(lines.join("\n"), { title: "Submit pull request", kind: flags.length ? "warning" : "info" }))) return;
+    setPrBusy(true);
+    setPrResults(null);
+    try {
+      const split = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+      const res = await api.submitPrs(repo.root, {
+        targetRepo: target.targetRepo.trim(),
+        headRemote: target.headRemote,
+        trunk: target.base.trim(),
+        force: target.force,
+        items: prBranches.map((b) => {
+          const d = review.prDrafts?.[b.name] ?? emptyDraft();
+          return { branch: b.name, title: d.title, body: d.body, draft: d.draft, reviewers: split(d.reviewers), labels: split(d.labels) };
+        }),
+      });
+      setPrResults(res);
+      const bad = res.find((r) => r.error);
+      flash(bad ? `Stopped at ${bad.branch}` : `${res.length} pull request${res.length === 1 ? "" : "s"} submitted`);
+      loadPrState();
+    } catch (e) {
+      setPrResults([{ branch: activeBranch ?? "", url: null, number: null, action: "", error: String(e) }]);
+    } finally {
+      setPrBusy(false);
+    }
+  };
 
   const pickRepo = async () => {
     const dir = await openDialog({ directory: true, multiple: false, title: "Open git repository" });
@@ -193,16 +387,127 @@ export default function App() {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
+  const fetchBase = async (base: string) => {
+    if (!repo) return;
+    setFetching(true);
+    try {
+      await api.fetchBase(repo.root, base);
+      flash(`Fetched ${base}`);
+      api.prInfo(repo.root).then(setPrInfo, () => {});
+      refresh();
+    } catch (e) {
+      setError(`Fetch failed: ${e}`);
+    } finally {
+      setFetching(false);
+    }
+  };
+
+  const openCommit = (sha: string) => {
+    if (!repo) return;
+    const s: DiffSpec = { kind: "commit", sha };
+    if (spec.kind === "pr") setPrReturn(spec);
+    setSpec(s);
+    loadDiff(repo.root, s);
+  };
+
+  const toggleUntracked = () => {
+    const next = !untrackedRef.current;
+    untrackedRef.current = next;
+    setShowUntracked(next);
+    localStorage.setItem(UNTRACKED_KEY, String(next));
+    refresh();
+  };
+
+  /** Open what the CLI, a second launch, or an ai-auditor:// link asked for. */
+  const applyLaunch = useCallback(
+    async (req: LaunchRequest, cold: boolean) => {
+      const changesMode = req.pr != null || req.stack != null;
+      const dir = req.repo ?? (cold ? loadRecent()[0] : null) ?? (changesMode ? repoRef.current?.root : null);
+      const info = dir ? await openRepo(dir, req.pr, req.stack) : repoRef.current;
+      if (req.warnings.length) setError(req.warnings.join(" · "));
+      if (!info) return;
+      const branch = info.branch;
+      if (req.title != null || req.body != null) {
+        setReview((r) => {
+          const cur = r.prDrafts?.[branch] ?? emptyDraft();
+          const next = { ...cur, title: req.title ?? cur.title, body: req.body ?? cur.body };
+          return { ...r, prDrafts: { ...r.prDrafts, [branch]: next } };
+        });
+      }
+      if (req.notes.length) {
+        const now = new Date().toISOString();
+        const added: ReviewComment[] = req.notes.map((body) => ({
+          file: "",
+          pane: "general",
+          side: "new",
+          startLine: null,
+          endLine: null,
+          oldRange: null,
+          newRange: null,
+          hunkHeader: null,
+          selectedText: "",
+          codeLines: [],
+          contextBefore: [],
+          contextAfter: [],
+          id: crypto.randomUUID(),
+          body,
+          createdAt: now,
+          status: "open",
+          specLabel: "a note passed in when the app was opened",
+        }));
+        setReview((r) => ({ ...r, comments: [...r.comments, ...added] }));
+      }
+      const panel = req.panel ?? (req.title != null || req.body != null ? "pr" : req.notes.length ? "review" : null);
+      if (panel) setSide(panel);
+    },
+    [openRepo],
+  );
+
   useEffect(() => {
     api.claudeStatus().then(setClaudePath).catch(() => setClaudePath(null));
-    api
-      .initialRepo()
-      .catch(() => null)
-      .then((p) => {
-        const target = p ?? loadRecent()[0];
-        if (target) openRepo(target);
+  }, []);
+
+  useEffect(() => {
+    let cold = true;
+    let busy = Promise.resolve();
+    // Run requests one at a time, in the order they arrived.
+    const drain = () => {
+      busy = busy.then(async () => {
+        const reqs = await api.takeLaunchRequests().catch(() => []);
+        for (const r of reqs) {
+          await applyLaunch(r, cold);
+          cold = false;
+        }
       });
-  }, [openRepo]);
+    };
+    const un = listen("launch://pending", drain);
+    drain();
+    return () => {
+      un.then((f) => f());
+    };
+  }, [applyLaunch]);
+
+  useEffect(() => {
+    if (repo) api.listWorktrees(repo.root).then(setWorktrees, () => setWorktrees([]));
+  }, [repo]);
+
+  const installCli = async () => {
+    try {
+      const cli = await api.installCli();
+      const skill = await api.installSkill();
+      flash(
+        `Installed ${cli.path} and the Claude Code skill at ${skill.path}` +
+          (cli.onPath ? "" : `. Add ${cli.path.replace(/\/ai-auditor$/, "")} to your PATH.`),
+      );
+    } catch (e) {
+      setError(`Install failed: ${e}`);
+    }
+  };
+
+  const switchWorktree = (path: string) => {
+    if (path === repo?.root) return;
+    openRepo(path, spec.kind === "pr" ? spec.base : null, spec.kind === "stack" ? spec.trunk : null);
+  };
 
   // Persist review state.
   useEffect(() => {
@@ -213,7 +518,7 @@ export default function App() {
 
   // Load both sides of the current file.
   useEffect(() => {
-    if (!repo || !file) return;
+    if (!repo || !file || (spec.kind === "stack" && !spec.head)) return;
     let cancelled = false;
     const get = async (side: Side, p: string | null): Promise<FileContent | null> => {
       if (!p) return null;
@@ -449,7 +754,7 @@ export default function App() {
         body,
         createdAt: new Date().toISOString(),
         status: "open",
-        specLabel: specLabel(spec),
+        specLabel: specLabel(spec, showUntracked),
       };
       setReview((r) => ({ ...r, comments: [...r.comments, c] }));
     }
@@ -475,6 +780,54 @@ export default function App() {
     }),
     [],
   );
+
+  const jumpToFlag = (f: AuditFlag) => {
+    const fi = files.findIndex((x) => filePath(x) === f.file);
+    if (fi < 0) return;
+    const fileChanges = changes.filter((x) => x.fileIndex === fi);
+    const hit =
+      fileChanges.find((x) => {
+        const h = files[fi].hunks[x.hunkIndex];
+        return h && f.line >= h.newStart && f.line < h.newStart + h.newCount;
+      }) ?? fileChanges[0];
+    go(changes.indexOf(hit));
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(`[data-flag-id="${CSS.escape(f.id)}"]`);
+      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+      el?.classList.add("flash");
+      window.setTimeout(() => el?.classList.remove("flash"), 1200);
+    }, 450);
+  };
+
+  const dismissFlag = (id: string) =>
+    setReview((r) => ({ ...r, dismissedFlags: [...(r.dismissedFlags ?? []), id] }));
+
+  const flagToComment = (f: AuditFlag) => {
+    const fd = files.find((x) => filePath(x) === f.file);
+    const hunk = fd?.hunks.find((h) => f.line >= h.newStart && f.line < h.newStart + h.newCount);
+    const line = hunk?.lines.find((l) => l.newLine === f.line);
+    const c: ReviewComment = {
+      file: f.file,
+      pane: "diff",
+      side: "new",
+      startLine: f.line,
+      endLine: f.line,
+      oldRange: null,
+      newRange: [f.line, f.line],
+      hunkHeader: hunk?.header ?? null,
+      selectedText: "",
+      codeLines: line ? [line.kind + line.text] : [],
+      contextBefore: [],
+      contextAfter: [],
+      id: crypto.randomUUID(),
+      body: `${RULE_LABEL[f.rule]}: ${f.message}`,
+      createdAt: new Date().toISOString(),
+      status: "open",
+      specLabel: specLabel(spec, showUntracked),
+    };
+    setReview((r) => ({ ...r, comments: [...r.comments, c], dismissedFlags: [...(r.dismissedFlags ?? []), f.id] }));
+    flash("Flag turned into a review comment");
+  };
 
   const jumpToComment = (c: ReviewComment) => {
     const fi = files.findIndex((f) => filePath(f) === c.file);
@@ -505,8 +858,11 @@ export default function App() {
 
   // ---------- send to Claude ----------
   const openSend = () => {
-    if (!repo || !openComments.length) return;
-    setSendPrompt({ prompt: buildPrompt(openComments, specLabel(spec), repo.name), ids: openComments.map((c) => c.id) });
+    if (!repo || !sendCount) return;
+    setSendPrompt({
+      prompt: buildPrompt(openComments, specLabel(spec, showUntracked), repo.name, flags),
+      ids: openComments.map((c) => c.id),
+    });
   };
 
   const doSend = async (mode: SendMode, prompt: string, opts: { markSent: boolean; permissionMode: string }) => {
@@ -582,6 +938,9 @@ export default function App() {
           if (hunkIndex >= 0) commentOnHunk(hunkIndex);
           else if (file) commentOnFile();
           break;
+        case "u":
+          if (specHasWorktree(spec)) toggleUntracked();
+          break;
         case "r":
           refresh();
           break;
@@ -604,6 +963,10 @@ export default function App() {
             Step through every change in a git repository, comment on anything, and hand the review to Claude Code.
           </p>
           <button className="primary big" onClick={pickRepo}>Open repository…</button>
+          <p className="muted small">
+            From a terminal or a Claude Code session: <code>ai-auditor [path] --pr</code>.{" "}
+            <a href="#" onClick={(e) => (e.preventDefault(), installCli())}>Install the command and Claude Code skill</a>
+          </p>
           {error && <div className="error">{error}</div>}
           {recent.length > 0 && (
             <div className="recent">
@@ -626,21 +989,61 @@ export default function App() {
     composer?.pane === pane ? (composer.rows ?? null) : chip?.pane === pane ? chip.rows : null;
 
   return (
-    <div className={`app ${showReview ? "with-review" : ""} ${consoleState.open ? "with-console" : ""}`}>
+    <div className={`app ${side ? "with-review" : ""} ${consoleState.open ? "with-console" : ""}`}>
       <header className="toolbar">
         <button className="ghost" onClick={pickRepo} title="Open another repository">📂</button>
         <div className="repo-name" title={repo.root}>
           <strong>{repo.name}</strong> <span className="muted">⎇ {repo.branch}</span>
         </div>
+        {worktrees.length > 1 && (
+          <select
+            className="worktree-select"
+            value={repo.root}
+            onChange={(e) => switchWorktree(e.target.value)}
+            title="Switch to another worktree of this repository"
+          >
+            {worktrees.map((w) => (
+              <option key={w.path} value={w.path}>
+                {w.branch ?? w.head?.slice(0, 7) ?? "?"} · {w.path.split("/").pop()}
+              </option>
+            ))}
+          </select>
+        )}
         <SpecPicker
           key={repo.root}
           spec={spec}
           commits={commits}
+          pr={prInfo}
+          prSummary={prSummary}
+          prBase={localStorage.getItem(prBaseKey(repo.root)) ?? prInfo?.defaultBase ?? null}
+          fetching={fetching}
+          onFetch={fetchBase}
+          stack={stack}
           onChange={(s) => {
             setSpec(s);
+            setPrReturn(null);
+            if (s.kind === "stack" && spec.kind !== "stack") setSide("pr");
             loadDiff(repo.root, s);
           }}
         />
+        {spec.kind === "commit" && prReturn && (
+          <button
+            className="small"
+            onClick={() => {
+              setSpec(prReturn);
+              loadDiff(repo.root, prReturn);
+              setPrReturn(null);
+            }}
+          >
+            ← Back to PR
+          </button>
+        )}
+        {specHasWorktree(spec) && (
+          <label className="toggle" title="Show files git isn't tracking yet (u)">
+            <input type="checkbox" checked={showUntracked} onChange={toggleUntracked} />
+            Untracked
+          </label>
+        )}
         <span className="spacer" />
         <div className="stepper">
           <button onClick={() => go(cur - 1)} disabled={cur <= 0} title="Previous change (k)">◀</button>
@@ -653,11 +1056,15 @@ export default function App() {
         <button className="ghost" onClick={refresh} disabled={loading} title="Refresh (r)">
           {loading ? "…" : "⟳"}
         </button>
-        <button className={`ghost ${showReview ? "on" : ""}`} onClick={() => setShowReview((v) => !v)} title="Review comments">
+        <button className={`ghost ${side === "review" ? "on" : ""}`} onClick={() => setSide((v) => (v === "review" ? null : "review"))} title="Review comments and comment audit">
           💬 {review.comments.filter((c) => c.status !== "resolved").length}
+          {flags.length > 0 && <span className="flag-count"> ⚑ {flags.length}</span>}
         </button>
-        <button className="primary" disabled={!openComments.length} onClick={openSend} title="⌘/Ctrl + Enter">
-          Send to Claude ({openComments.length})
+        <button className={`ghost ${side === "pr" ? "on" : ""}`} onClick={() => setSide((v) => (v === "pr" ? null : "pr"))} title="Stage and submit the pull request">
+          ⇪ {stackMode ? "Stack" : "PR"}
+        </button>
+        <button className="primary" disabled={!sendCount} onClick={openSend} title="⌘/Ctrl + Enter">
+          Send to Claude ({sendCount})
         </button>
       </header>
 
@@ -675,6 +1082,9 @@ export default function App() {
         viewed={viewed}
         comments={review.comments}
         onSelectFile={selectFile}
+        prCommits={spec.kind === "pr" ? (prSummary?.commits ?? []) : undefined}
+        onOpenCommit={openCommit}
+        flags={flags}
       />
 
       <main className="panes">
@@ -698,6 +1108,9 @@ export default function App() {
             onCommentFile={() => commentOnFile()}
             onToggleViewed={toggleViewed}
             actions={actions}
+            flags={fileFlags}
+            onDismissFlag={dismissFlag}
+            onFlagToComment={flagToComment}
           />
         </section>
         <section className="pane-wrap" onMouseUp={onPaneMouseUp("file")}>
@@ -715,7 +1128,36 @@ export default function App() {
         </section>
       </main>
 
-      {showReview && (
+      {side === "pr" && (
+        <PrPanel
+          mode={stackMode ? "stack" : "single"}
+          ctx={prCtx}
+          target={target}
+          onTarget={(t) => setReview((r) => ({ ...r, prTarget: t }))}
+          branches={prBranches}
+          active={activeBranch}
+          onSelectBranch={(name) => {
+            const b = stack.find((x) => x.name === name);
+            if (b && spec.kind === "stack") {
+              const s: DiffSpec = { ...spec, parent: b.parent, head: b.name };
+              setSpec(s);
+              loadDiff(repo.root, s);
+            }
+          }}
+          drafts={review.prDrafts ?? {}}
+          onDraft={setDraft}
+          onFill={fillDraft}
+          auditCount={flags.length}
+          busy={prBusy}
+          results={prResults}
+          loading={stackLoading}
+          onRefresh={loadPrState}
+          onSubmit={submitPrs}
+          onClose={() => setSide(null)}
+        />
+      )}
+
+      {side === "review" && (
         <ReviewPanel
           comments={review.comments}
           onJump={jumpToComment}
@@ -725,7 +1167,12 @@ export default function App() {
           onAddGeneral={() => commentOnFile(true)}
           onSend={openSend}
           onClearResolved={() => setReview((r) => ({ ...r, comments: r.comments.filter((c) => c.status !== "resolved") }))}
-          onClose={() => setShowReview(false)}
+          onClose={() => setSide(null)}
+          flags={flags}
+          onJumpFlag={jumpToFlag}
+          onDismissFlag={dismissFlag}
+          onResetFlags={() => setReview((r) => ({ ...r, dismissedFlags: [] }))}
+          dismissedCount={allFlags.length - flags.length}
         />
       )}
 
@@ -740,10 +1187,13 @@ export default function App() {
       )}
 
       <footer className="statusbar">
-        <span>{specLabel(spec)}</span>
+        <span>{specLabel(spec, showUntracked)}</span>
         <span className="spacer" />
+        <button className="ghost small" onClick={installCli} title="Install the ai-auditor command and the Claude Code skill">
+          Install CLI + skill
+        </button>
         <span className="muted">
-          j/k change · J/K file · space viewed+next · c comment · select code or click a line number to comment · ⌘↵ send
+          j/k change · J/K file · space viewed+next · c comment · u untracked · select code or click a line number to comment · ⌘↵ send
         </span>
       </footer>
 
@@ -772,7 +1222,7 @@ export default function App() {
       {sendPrompt && (
         <SendDialog
           prompt={sendPrompt.prompt}
-          count={sendPrompt.ids.length}
+          count={sendPrompt.ids.length + flags.length}
           claudePath={claudePath}
           busy={consoleState.running}
           onSend={doSend}

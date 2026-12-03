@@ -1,5 +1,6 @@
 import { languageFor } from "./highlight";
-import type { ReviewComment } from "./types";
+import { COMMENT_RULES, RULE_LABEL } from "./audit";
+import type { AuditFlag, ReviewComment } from "./types";
 
 function fence(lines: string[], lang: string): string {
   const body = lines.join("\n");
@@ -14,12 +15,24 @@ function location(c: ReviewComment): string {
   return `${c.file}:${range}${c.side === "old" ? " (pre-change version)" : ""}`;
 }
 
-export function buildPrompt(comments: ReviewComment[], specLabel: string, repoName: string): string {
+export function buildPrompt(
+  comments: ReviewComment[],
+  specLabel: string,
+  repoName: string,
+  flags: AuditFlag[] = [],
+): string {
   const out: string[] = [];
+  const parts = [
+    comments.length && `${comments.length} review comment${comments.length === 1 ? "" : "s"}`,
+    flags.length && `${flags.length} comment-audit flag${flags.length === 1 ? "" : "s"}`,
+  ].filter(Boolean);
   out.push(
-    `I reviewed ${specLabel} in \`${repoName}\` and left ${comments.length} review comment${comments.length === 1 ? "" : "s"}.`,
+    `I reviewed ${specLabel} in \`${repoName}\` and left ${parts.join(" and ")}.`,
     "",
-    "Please address every comment below. Each one includes the file, line numbers, the exact code it refers to, and surrounding context.",
+    "Our comment rules apply to all code you write or change:",
+    ...COMMENT_RULES.map((r) => `- ${r}`),
+    "",
+    "Please address every item below. Each one includes the file, line numbers, the exact code it refers to, and surrounding context.",
     "- Line numbers refer to the current (post-change) version of the file unless marked as the pre-change version.",
     "- Diff excerpts use `+` for added lines, `-` for removed lines, and a space for unchanged context.",
     "- Fix the code directly. If a comment is a question, or you believe the current code is correct, answer it briefly instead of changing code.",
@@ -53,6 +66,15 @@ export function buildPrompt(comments: ReviewComment[], specLabel: string, repoNa
     }
     out.push("**Review comment:**", ...c.body.trim().split("\n").map((l) => `> ${l}`), "");
   });
+
+  if (flags.length) {
+    out.push("## Comment audit", "", "These added comments break the rules above. Fix or remove each one.", "");
+    for (const f of flags) {
+      out.push(`- \`${f.file}:${f.line}\` (${RULE_LABEL[f.rule]}) ${f.message}`);
+      if (f.comment) out.push(`  > ${f.comment.replace(/\n/g, " ")}`);
+    }
+    out.push("");
+  }
 
   return out.join("\n").trimEnd() + "\n";
 }

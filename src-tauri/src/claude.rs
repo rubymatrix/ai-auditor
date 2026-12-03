@@ -24,7 +24,7 @@ struct DonePayload {
 
 /// Env captured from the user's login shell. GUI apps on macOS/Linux start with a
 /// minimal PATH, so `claude` (and node, git hooks, etc.) would otherwise be missing.
-fn login_path() -> Option<&'static str> {
+pub fn login_path() -> Option<&'static str> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
     PATH.get_or_init(|| {
         if cfg!(windows) {
@@ -44,7 +44,14 @@ fn login_path() -> Option<&'static str> {
 }
 
 fn find_claude() -> Result<String, String> {
-    let exe = if cfg!(windows) { "claude.exe" } else { "claude" };
+    find_exe("claude")
+        .ok_or_else(|| "Could not find the `claude` CLI. Install Claude Code or add it to your PATH.".into())
+}
+
+/// Locate a CLI the way the user's shell would, even when launched from the Finder/Dock.
+pub fn find_exe(name: &str) -> Option<String> {
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let cmd_name = format!("{name}.cmd");
     let mut dirs: Vec<std::path::PathBuf> = vec![];
     if let Some(p) = login_path() {
         dirs.extend(std::env::split_paths(p));
@@ -62,17 +69,17 @@ fn find_claude() -> Result<String, String> {
     dirs.push("/opt/homebrew/bin".into());
     dirs.push("/usr/local/bin".into());
     for d in dirs {
-        for name in [exe, "claude.cmd"] {
-            let c = d.join(name);
+        for n in [&exe, &cmd_name] {
+            let c = d.join(n);
             if c.is_file() {
-                return Ok(c.to_string_lossy().into_owned());
+                return Some(c.to_string_lossy().into_owned());
             }
         }
     }
-    Err("Could not find the `claude` CLI. Install Claude Code or add it to your PATH.".into())
+    None
 }
 
-fn apply_env(cmd: &mut Command) {
+pub fn apply_env(cmd: &mut Command) {
     if let Some(p) = login_path() {
         cmd.env("PATH", p);
     }

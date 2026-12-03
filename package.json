@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:e2e:build": "tauri build --debug --no-bundle --features test-driver",
+    "test:e2e": "node --experimental-strip-types --no-warnings --test --test-concurrency=1 tests/e2e/*.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

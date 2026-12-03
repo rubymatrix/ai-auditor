@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { escapeHtml } from "../highlight";
-import type { DiffLine, FileDiff, ReviewComment } from "../types";
+import { RULE_LABEL } from "../audit";
+import type { AuditFlag, DiffLine, FileDiff, ReviewComment } from "../types";
 import { filePath } from "../types";
 import { InlineComments, type CommentActions } from "./InlineComments";
 
@@ -34,6 +35,24 @@ interface Props {
   onCommentFile: () => void;
   onToggleViewed: (id: string) => void;
   actions: CommentActions;
+  flags: AuditFlag[];
+  onDismissFlag: (id: string) => void;
+  onFlagToComment: (f: AuditFlag) => void;
+}
+
+function FlagRows({ flags, onDismiss, onComment }: { flags: AuditFlag[]; onDismiss: (id: string) => void; onComment: (f: AuditFlag) => void }) {
+  return (
+    <div className="audit-flags" onMouseUp={(e) => e.stopPropagation()}>
+      {flags.map((f) => (
+        <div key={f.id} className="audit-flag" data-flag-id={f.id}>
+          <span className="af-rule">⚑ {RULE_LABEL[f.rule]}</span>
+          <span className="af-msg">{f.message}</span>
+          <button className="ghost small" onClick={() => onComment(f)} title="Turn into a review comment you can edit">💬</button>
+          <button className="ghost small" onClick={() => onDismiss(f.id)} title="Ignore this flag">Dismiss</button>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /** Row index a comment card renders under; -1 = top of the pane. */
@@ -71,6 +90,12 @@ export function DiffPane(props: Props) {
     }
     return m;
   }, [comments, rows, file]);
+
+  const flagsByLine = useMemo(() => {
+    const m = new Map<number, AuditFlag[]>();
+    for (const f of props.flags) m.set(f.line, [...(m.get(f.line) ?? []), f]);
+    return m;
+  }, [props.flags]);
 
   const commentedRows = useMemo(() => {
     const s = new Set<number>();
@@ -181,6 +206,9 @@ export function DiffPane(props: Props) {
                   <span className="text" dangerouslySetInnerHTML={{ __html: lineHtml(l) || " " }} />
                 )}
               </div>
+              {l.kind === "+" && l.newLine != null && flagsByLine.get(l.newLine) && (
+                <FlagRows flags={flagsByLine.get(l.newLine)!} onDismiss={props.onDismissFlag} onComment={props.onFlagToComment} />
+              )}
               {rowComments && <InlineComments comments={rowComments} actions={actions} />}
             </div>
           );
