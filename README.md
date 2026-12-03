@@ -77,3 +77,7 @@ npm run test:e2e:build
 ```bash
 npm run test:e2e
 ```
+
+## License
+
+[GPL-3.0](LICENSE)

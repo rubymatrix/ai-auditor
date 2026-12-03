@@ -3,6 +3,7 @@ name = "ai-auditor"
 version = "0.1.0"
 description = "Diff review app that sends review comments to Claude Code"
 authors = ["Joshua T"]
+license = "GPL-3.0-only"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
